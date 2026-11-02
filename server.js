@@ -2177,6 +2177,99 @@ app.get("/attendance/summary", requireTeacherAuth, requireOwnedClass, async (req
 
 
 
+// ----------------- Per-student Statistics Endpoint -----------------
+// GET /statistics/students
+// Everything the teacher's "По студенти" statistics are computed from, for all
+// of the teacher's courses, in one request. Only students currently enrolled
+// in a course are included for that course (same as /attendance/summary).
+// {
+//   courses:  [{ id, name }],
+//   lessons:  [[lesson_id, course_id, started_at_ms|null, ended_at_ms|null]],
+//   students: [{ id, full_name, faculty_number, course_ids: [course_id, ...] }],
+//   records:  [[lesson_id, student_id, present 1|0, joined_at_ms|null, left_at_ms|null]]
+// }
+// Lessons are ordered as they were held (migrated lessons without a date first).
+app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    const teacherId = req.authTeacherId;
+    const ms = (value) => (value ? new Date(value).getTime() : null);
+    try {
+        const [courses, lessons, enrollments, records] = await Promise.all([
+            pool.query(
+                "SELECT id, name FROM courses WHERE teacher_id = $1 ORDER BY name ASC, id ASC",
+                [teacherId]
+            ),
+            pool.query(
+                `
+                SELECT l.id, l.course_id, l.started_at, l.ended_at
+                FROM lessons l
+                JOIN courses c ON c.id = l.course_id
+                WHERE c.teacher_id = $1
+                ORDER BY l.started_at ASC NULLS FIRST, l.id ASC
+                `,
+                [teacherId]
+            ),
+            pool.query(
+                `
+                SELECT e.course_id, e.student_id, u.full_name, st.faculty_number_encrypted
+                FROM course_enrollments e
+                JOIN courses c   ON c.id = e.course_id
+                JOIN students st ON st.user_id = e.student_id
+                JOIN users u     ON u.id = e.student_id
+                WHERE c.teacher_id = $1
+                ORDER BY u.full_name ASC, e.student_id ASC
+                `,
+                [teacherId]
+            ),
+            pool.query(
+                `
+                SELECT ar.lesson_id, ar.student_id, s.counts_as_present, ar.joined_at, ar.left_at
+                FROM attendance_records ar
+                JOIN lessons l              ON l.id = ar.lesson_id
+                JOIN courses c              ON c.id = l.course_id
+                JOIN course_enrollments e   ON e.course_id = l.course_id AND e.student_id = ar.student_id
+                JOIN attendance_statuses s  ON s.code = ar.status_code
+                WHERE c.teacher_id = $1
+                `,
+                [teacherId]
+            ),
+        ]);
+
+        const studentsById = new Map();
+        for (const row of enrollments.rows) {
+            const id = Number(row.student_id);
+            let student = studentsById.get(id);
+            if (!student) {
+                const resolved = withAttendanceStudentIdentifiers(row);
+                student = {
+                    id,
+                    full_name: row.full_name,
+                    faculty_number: resolved.faculty_number || null,
+                    course_ids: [],
+                };
+                studentsById.set(id, student);
+            }
+            student.course_ids.push(Number(row.course_id));
+        }
+
+        return res.send({
+            courses: courses.rows.map((row) => ({ id: Number(row.id), name: row.name })),
+            lessons: lessons.rows.map((row) => [Number(row.id), Number(row.course_id), ms(row.started_at), ms(row.ended_at)]),
+            students: Array.from(studentsById.values()),
+            records: records.rows.map((row) => [
+                Number(row.lesson_id),
+                Number(row.student_id),
+                row.counts_as_present ? 1 : 0,
+                ms(row.joined_at),
+                ms(row.left_at),
+            ]),
+        });
+    } catch (error) {
+        logRouteError(req, "STATISTICS_STUDENTS_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
 // ----------------- Remove Student from Class Endpoint -----------------
 // Expects body: { class_id: number, faculty_number: string }
 // The student's attendance records stay; only the enrollment is removed.
