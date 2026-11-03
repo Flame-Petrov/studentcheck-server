@@ -65,7 +65,8 @@ const buildPostClassStudentsHandler = ({ pool, normalize, hashForLookup, addStud
                 return res.status(401).send({ error: "Invalid or expired token" });
             }
 
-            const classResult = await pool.query("SELECT id, teacher_id FROM courses WHERE id = $1", [classId]);
+            // Archived and deleted classes take no new students
+            const classResult = await pool.query("SELECT id, teacher_id FROM active_courses WHERE id = $1", [classId]);
             if (!classResult.rows.length) {
                 return res.status(404).send({ error: "Class not found" });
             }

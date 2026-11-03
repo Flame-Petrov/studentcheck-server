@@ -798,7 +798,7 @@ const requireOwnedClass = async (req, res, next) => {
     const classId = Number.parseInt(String(rawClassId ?? ""), 10);
     if (!Number.isInteger(classId) || classId <= 0) return next();
     try {
-        const result = await pool.query("SELECT teacher_id FROM courses WHERE id = $1", [classId]);
+        const result = await pool.query("SELECT teacher_id FROM active_courses WHERE id = $1", [classId]);
         if (result.rows.length === 0) {
             return res.status(404).send({ error: "Class not found" });
         }
@@ -907,6 +907,16 @@ const verifyAndPrintTables = async (client) => {
         emitLog("error", "DB_SCHEMA_MISSING_TABLES", {
             tables: missingTables,
             hint: "Apply db/schema.sql to the database.",
+        });
+    }
+
+    // Every class read goes through this view (archived and deleted classes are hidden)
+    const { rows: viewRows } = await client.query(
+        "SELECT 1 FROM pg_views WHERE schemaname = 'public' AND viewname = 'active_courses'"
+    );
+    if (viewRows.length === 0) {
+        emitLog("error", "DB_SCHEMA_MISSING_ACTIVE_COURSES", {
+            hint: "Run db/migrations/2026-11-03_archive_courses.sql: class routes fail until then.",
         });
     }
 };
@@ -1592,7 +1602,7 @@ app.get("/classes", requireTeacherAuth, async (req, res) => {
             }
 
             const classResult = await pool.query(
-                `SELECT ${CLASS_COLUMNS_SQL} FROM courses c WHERE c.id = $1 AND c.teacher_id = $2`,
+                `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.id = $1 AND c.teacher_id = $2`,
                 [requestedClassId, req.authTeacherId]
             );
             if (classResult.rows.length === 0) {
@@ -1608,7 +1618,7 @@ app.get("/classes", requireTeacherAuth, async (req, res) => {
         }
 
         const classes = await pool.query(
-            `SELECT ${CLASS_COLUMNS_SQL} FROM courses c WHERE c.teacher_id = $1 ORDER BY c.id DESC`,
+            `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.teacher_id = $1 ORDER BY c.id DESC`,
             [req.authTeacherId]
         );
         return res.send({ message: "Classes fetched", classes: classes.rows });
@@ -1618,9 +1628,9 @@ app.get("/classes", requireTeacherAuth, async (req, res) => {
     }
 });
 
-// Checks that a class exists and belongs to the teacher; sends the error response if not.
+// Checks that an active class exists and belongs to the teacher; sends the error response if not.
 const ensureTeacherOwnsClass = async (req, res, classId, forbiddenMessage) => {
-    const { rows } = await pool.query("SELECT teacher_id FROM courses WHERE id = $1", [classId]);
+    const { rows } = await pool.query("SELECT teacher_id FROM active_courses WHERE id = $1", [classId]);
     if (rows.length === 0) {
         res.status(404).send({ error: "Class not found" });
         return false;
@@ -1650,7 +1660,10 @@ app.put("/classes", requireTeacherAuth, async (req, res) => {
     try {
         if (!(await ensureTeacherOwnsClass(req, res, classIdNum, "You do not have permission to rename this class"))) return;
 
-        await pool.query("UPDATE courses SET name = $1 WHERE id = $2", [newName, classIdNum]);
+        await pool.query(
+            "UPDATE courses SET name = $1 WHERE id = $2 AND archived_at IS NULL AND deleted_at IS NULL",
+            [newName, classIdNum]
+        );
         return res.status(200).send({ success: true });
     } catch (error) {
         if (error?.code === "23505") {
@@ -1661,22 +1674,177 @@ app.put("/classes", requireTeacherAuth, async (req, res) => {
     }
 });
 
-// ----------------- Class Deletion Endpoint -----------------
+// ----------------- Class archive -----------------
+// A class is never removed from the database. Its states:
+//   active    archived_at NULL                          -> everywhere (list, scans, statistics, students)
+//   archived  archived_at set, deleted_at NULL          -> only in the teacher's archive; can be restored
+//   deleted   deleted_at set (only from the archive)    -> hidden everywhere, kept with all its data
+// Every read of classes goes through the active_courses view. A query that
+// reads courses directly must say so with the marker /* any state */
+// (tests/classArchive.test.js checks this).
+
+// The teacher's class in any state; sends 400/404/403 and returns null if it is not theirs.
+const findTeacherCourse = async (req, res, classId, forbiddenMessage) => {
+    if (!classId) {
+        res.status(400).send({ error: "classId is required" });
+        return null;
+    }
+    const { rows } = await pool.query(
+        "SELECT id, teacher_id, name, archived_at, deleted_at FROM courses /* any state */ WHERE id = $1",
+        [classId]
+    );
+    if (rows.length === 0) {
+        res.status(404).send({ error: "Class not found" });
+        return null;
+    }
+    if (Number(rows[0].teacher_id) !== Number(req.authTeacherId)) {
+        res.status(403).send({ error: forbiddenMessage });
+        return null;
+    }
+    return rows[0];
+};
+
+// First free "<name> (n)" among the teacher's active classes, for a restore whose name is taken.
+const suggestFreeClassName = async (teacherId, name) => {
+    const { rows } = await pool.query("SELECT name FROM active_courses WHERE teacher_id = $1", [teacherId]);
+    const taken = new Set(rows.map((row) => String(row.name).toLocaleLowerCase()));
+    for (let n = 2; n < 1000; n += 1) {
+        const candidate = `${name} (${n})`;
+        if (!taken.has(candidate.toLocaleLowerCase())) return candidate;
+    }
+    return `${name} (${Date.now()})`;
+};
+
+// Moves an active class to the archive. Its students, lessons and attendance stay.
 // Expects body: { classId: number }
-// Enrollments, lessons and attendance records go with the class (ON DELETE CASCADE).
-app.delete("/classes", requireTeacherAuth, async (req, res) => {
+const archiveClassHandler = async (req, res) => {
     logRequestStart(req);
+    try {
+        const course = await findTeacherCourse(req, res, parsePositiveInteger(req.body?.classId), "You do not have permission to archive this class");
+        if (!course) return;
+        if (course.deleted_at) return res.status(404).send({ error: "Class not found" });
+        if (!course.archived_at) {
+            await pool.query(
+                "UPDATE courses SET archived_at = now() WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL",
+                [course.id]
+            );
+        }
+        // Already archived (e.g. a retried request): same answer
+        return res.status(200).send({ success: true, archived: true });
+    } catch (error) {
+        logRouteError(req, "CLASS_ARCHIVE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+};
+// DELETE /classes is what "delete class" has always called: it now archives.
+app.delete("/classes", requireTeacherAuth, archiveClassHandler);
+app.post("/classes/archive", requireTeacherAuth, archiveClassHandler);
 
-    const classIdNum = parsePositiveInteger(req.body?.classId);
+// The teacher's archived classes, newest first, with what tells same-named ones apart.
+app.get("/classes/archived", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    try {
+        const { rows } = await pool.query(
+            `
+            SELECT
+                c.id,
+                c.name,
+                c.created_at,
+                c.archived_at,
+                (SELECT count(*)::integer FROM lessons l WHERE l.course_id = c.id) AS lessons_count,
+                (SELECT min(l.started_at) FROM lessons l WHERE l.course_id = c.id) AS first_lesson_at,
+                (SELECT max(l.started_at) FROM lessons l WHERE l.course_id = c.id) AS last_lesson_at,
+                (SELECT count(*)::integer FROM course_enrollments e WHERE e.course_id = c.id) AS students_count
+            FROM courses /* any state */ c
+            WHERE c.teacher_id = $1 AND c.archived_at IS NOT NULL AND c.deleted_at IS NULL
+            ORDER BY c.archived_at DESC, c.id DESC
+            `,
+            [req.authTeacherId]
+        );
+        const iso = (value) => (value ? new Date(value).toISOString() : null);
+        return res.send({
+            classes: rows.map((row) => ({
+                id: Number(row.id),
+                name: row.name,
+                created_at: iso(row.created_at),
+                archived_at: iso(row.archived_at),
+                lessons_count: Number(row.lessons_count) || 0,
+                first_lesson_at: iso(row.first_lesson_at),
+                last_lesson_at: iso(row.last_lesson_at),
+                students_count: Number(row.students_count) || 0,
+            })),
+        });
+    } catch (error) {
+        logRouteError(req, "ARCHIVED_CLASSES_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
 
-    if (!classIdNum) {
-        return res.status(400).send({ error: "classId is required" });
+// Brings an archived class back to the main list, optionally under a new name.
+// Expects body: { classId: number, name?: string }
+// 409 { code: "name_taken", suggestedName } when an active class already has the name.
+app.post("/classes/restore", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    const requestedName = req.body?.name;
+    if (requestedName !== undefined && (typeof requestedName !== "string" || !requestedName.trim())) {
+        return res.status(400).send({ error: "name must be a non-empty string" });
     }
     try {
-        if (!(await ensureTeacherOwnsClass(req, res, classIdNum, "You do not have permission to delete this class"))) return;
+        const course = await findTeacherCourse(req, res, parsePositiveInteger(req.body?.classId), "You do not have permission to restore this class");
+        if (!course) return;
+        if (course.deleted_at) return res.status(404).send({ error: "Class not found" });
+        const newName = requestedName !== undefined ? requestedName.trim() : course.name;
+        if (!course.archived_at) {
+            // Already active (e.g. a retried request)
+            return res.status(200).send({ success: true, class: { id: Number(course.id), name: course.name } });
+        }
+        try {
+            const { rows } = await pool.query(
+                `
+                UPDATE courses SET archived_at = NULL, name = $2
+                WHERE id = $1 AND archived_at IS NOT NULL AND deleted_at IS NULL
+                RETURNING id, name
+                `,
+                [course.id, newName]
+            );
+            const restored = rows[0] || { id: course.id, name: newName };
+            return res.status(200).send({ success: true, class: { id: Number(restored.id), name: restored.name } });
+        } catch (error) {
+            if (error?.code === "23505") {
+                return res.status(409).send({
+                    ...DUPLICATE_CLASS_NAME_RESPONSE,
+                    code: "name_taken",
+                    name: newName,
+                    suggestedName: await suggestFreeClassName(req.authTeacherId, newName),
+                });
+            }
+            throw error;
+        }
+    } catch (error) {
+        logRouteError(req, "CLASS_RESTORE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
 
-        await pool.query("DELETE FROM courses WHERE id = $1", [classIdNum]);
-        return res.status(200).send({ success: true });
+// Deletes an archived class for the teacher: it disappears from the archive
+// too, but the class, its lessons and attendance stay in the database.
+// Expects body: { classId: number }
+app.delete("/classes/archived", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    try {
+        const course = await findTeacherCourse(req, res, parsePositiveInteger(req.body?.classId), "You do not have permission to delete this class");
+        if (!course) return;
+        if (!course.deleted_at) {
+            if (!course.archived_at) {
+                return res.status(409).send({ error: "Only archived classes can be deleted", code: "not_archived" });
+            }
+            await pool.query(
+                "UPDATE courses SET deleted_at = now() WHERE id = $1 AND archived_at IS NOT NULL AND deleted_at IS NULL",
+                [course.id]
+            );
+        }
+        // Already deleted (e.g. a retried request): same answer
+        return res.status(200).send({ success: true, deleted: true });
     } catch (error) {
         logRouteError(req, "CLASS_DELETE_ERROR", error);
         return res.status(500).send({ error: "Internal server error" });
@@ -1750,7 +1918,7 @@ app.get("/student/courses", requireStudentAuth, async (req, res) => {
                 COALESCE(a.lessons_attended, 0) AS attended,
                 COALESCE(a.lessons_total, 0) AS total
             FROM course_enrollments e
-            JOIN courses c ON c.id = e.course_id
+            JOIN active_courses c ON c.id = e.course_id
             LEFT JOIN student_course_attendance a ON a.course_id = e.course_id AND a.student_id = e.student_id
             WHERE e.student_id = $1
             ORDER BY c.name ASC, c.id ASC
@@ -1780,7 +1948,7 @@ app.get("/student/courses/:classId/lessons", requireStudentAuth, async (req, res
     }
     try {
         const enrollment = await pool.query(
-            "SELECT 1 FROM course_enrollments WHERE course_id = $1 AND student_id = $2",
+            "SELECT 1 FROM course_enrollments e JOIN active_courses c ON c.id = e.course_id WHERE e.course_id = $1 AND e.student_id = $2",
             [classId, req.authStudentId]
         );
         if (!enrollment.rows.length) {
@@ -1841,7 +2009,7 @@ app.post("/attendance/finish", requireTeacherAuth, requireOwnedClass, async (req
         // Serialize writes for this class so retries of the same session stay deterministic.
         await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [classIdNum]);
 
-        const classCheck = await client.query("SELECT id FROM courses WHERE id = $1", [classIdNum]);
+        const classCheck = await client.query("SELECT id FROM active_courses WHERE id = $1", [classIdNum]);
         if (!classCheck.rows.length) {
             await client.query("ROLLBACK");
             transactionOpen = false;
@@ -2196,14 +2364,14 @@ app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
     try {
         const [courses, lessons, enrollments, records] = await Promise.all([
             pool.query(
-                "SELECT id, name FROM courses WHERE teacher_id = $1 ORDER BY name ASC, id ASC",
+                "SELECT id, name FROM active_courses WHERE teacher_id = $1 ORDER BY name ASC, id ASC",
                 [teacherId]
             ),
             pool.query(
                 `
                 SELECT l.id, l.course_id, l.started_at, l.ended_at
                 FROM lessons l
-                JOIN courses c ON c.id = l.course_id
+                JOIN active_courses c ON c.id = l.course_id
                 WHERE c.teacher_id = $1
                 ORDER BY l.started_at ASC NULLS FIRST, l.id ASC
                 `,
@@ -2213,7 +2381,7 @@ app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
                 `
                 SELECT e.course_id, e.student_id, u.full_name, st.faculty_number_encrypted
                 FROM course_enrollments e
-                JOIN courses c   ON c.id = e.course_id
+                JOIN active_courses c ON c.id = e.course_id
                 JOIN students st ON st.user_id = e.student_id
                 JOIN users u     ON u.id = e.student_id
                 WHERE c.teacher_id = $1
@@ -2226,7 +2394,7 @@ app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
                 SELECT ar.lesson_id, ar.student_id, s.counts_as_present, ar.joined_at, ar.left_at
                 FROM attendance_records ar
                 JOIN lessons l              ON l.id = ar.lesson_id
-                JOIN courses c              ON c.id = l.course_id
+                JOIN active_courses c       ON c.id = l.course_id
                 JOIN course_enrollments e   ON e.course_id = l.course_id AND e.student_id = ar.student_id
                 JOIN attendance_statuses s  ON s.code = ar.status_code
                 WHERE c.teacher_id = $1
@@ -2343,7 +2511,7 @@ app.post("/update_completed_classes_count", requireTeacherAuth, async (req, res)
     }
 
     const { rows } = await pool.query(
-        `SELECT ${CLASS_COLUMNS_SQL} FROM courses c WHERE c.id = $1 AND c.teacher_id = $2`,
+        `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.id = $1 AND c.teacher_id = $2`,
         [classIdNum, req.authTeacherId]
     );
     if (rows.length === 0) {

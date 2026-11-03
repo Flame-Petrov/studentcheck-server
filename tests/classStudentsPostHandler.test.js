@@ -40,7 +40,7 @@ const makeHandler = ({ classesById = {}, teacherByEmail = {}, addStudentsToClass
                 const id = teacherByEmail[values[0]];
                 return { rows: id ? [{ id }] : [] };
             }
-            if (sql.includes("FROM courses WHERE id = $1")) {
+            if (sql.includes("FROM active_courses WHERE id = $1")) {
                 const cls = classesById[Number(values[0])];
                 return { rows: cls ? [{ id: cls.id, teacher_id: cls.teacher_id }] : [] };
             }
