@@ -919,6 +919,16 @@ const verifyAndPrintTables = async (client) => {
             hint: "Run db/migrations/2026-11-03_archive_courses.sql: class routes fail until then.",
         });
     }
+
+    // Classes have a type (lecture / seminar / laboratory)
+    const { rows: classTypeRows } = await client.query(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'active_courses' AND column_name = 'class_type'"
+    );
+    if (classTypeRows.length === 0) {
+        emitLog("error", "DB_SCHEMA_MISSING_CLASS_TYPE", {
+            hint: "Run db/migrations/2026-12-02_course_class_type.sql: class routes fail until then.",
+        });
+    }
 };
 
 
@@ -1550,27 +1560,38 @@ app.get("/students", requireTeacherAuth, async (req, res) => {
 const DUPLICATE_CLASS_NAME_RESPONSE = { error: "You already have a class with this name" };
 
 // "completed_classes_count" is the number of lessons held, kept under the old name.
+// class_type is null only for classes created before types existed.
 const CLASS_COLUMNS_SQL = `
     c.id,
     c.teacher_id,
     c.name,
+    c.class_type,
     (SELECT count(*)::integer FROM lessons l WHERE l.course_id = c.id) AS completed_classes_count`;
 
+// Same values as the courses_class_type_valid constraint in db/schema.sql.
+const CLASS_TYPES = ["lecture", "seminar", "laboratory"];
+
 // ----------------- Class Creation Endpoint -----------------
-// Expects body: { name: string, students?: Array }
+// Expects body: { name: string, class_type: "lecture" | "seminar" | "laboratory", students?: Array }
 app.post("/classes", requireTeacherAuth, async (req, res) => {
     logRequestStart(req);
 
-    const { name, students } = req.body || {};
+    const { name, students, class_type: classType } = req.body || {};
     const className = typeof name === "string" ? name.trim() : "";
 
     if (!className) {
         return res.status(400).send({ error: "Class name is required" });
     }
+    if (!CLASS_TYPES.includes(classType)) {
+        return res.status(400).send({
+            error: "class_type is required: lecture, seminar or laboratory",
+            code: "class_type_required",
+        });
+    }
     try {
         const insertResult = await pool.query(
-            "INSERT INTO courses (teacher_id, name) VALUES ($1, $2) RETURNING id, teacher_id, name",
-            [req.authTeacherId, className]
+            "INSERT INTO courses (teacher_id, name, class_type) VALUES ($1, $2, $3) RETURNING id, teacher_id, name, class_type",
+            [req.authTeacherId, className, classType]
         );
 
         const created = insertResult.rows[0];
@@ -1749,6 +1770,7 @@ app.get("/classes/archived", requireTeacherAuth, async (req, res) => {
             SELECT
                 c.id,
                 c.name,
+                c.class_type,
                 c.created_at,
                 c.archived_at,
                 (SELECT count(*)::integer FROM lessons l WHERE l.course_id = c.id) AS lessons_count,
@@ -1766,6 +1788,7 @@ app.get("/classes/archived", requireTeacherAuth, async (req, res) => {
             classes: rows.map((row) => ({
                 id: Number(row.id),
                 name: row.name,
+                class_type: row.class_type || null,
                 created_at: iso(row.created_at),
                 archived_at: iso(row.archived_at),
                 lessons_count: Number(row.lessons_count) || 0,
