@@ -33,4 +33,11 @@ for (const [label, text] of [["schema.sql", schema], ["migration", migration]]) 
 assert.match(server, /if \(!CLASS_TYPES\.includes\(classType\)\)/);
 assert.match(server, /INSERT INTO courses \(teacher_id, name, class_type\) VALUES \(\$1, \$2, \$3\)/);
 
+// PUT /classes can change the type (validated against the same list), never clear it
+const putClasses = server.slice(server.indexOf('app.put("/classes"'), server.indexOf("// ----------------- Class archive"));
+assert.ok(putClasses.length > 0, "PUT /classes handler must exist");
+assert.match(putClasses, /if \(hasType && !CLASS_TYPES\.includes\(classType\)\)/);
+assert.match(putClasses, /sets\.push\(`class_type = \$\$\{params\.length\}`\)/);
+assert.match(putClasses, /if \(!hasName && !hasType\)/);
+
 console.log("classType.test.js: OK");

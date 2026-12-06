@@ -1659,27 +1659,50 @@ const ensureTeacherOwnsClass = async (req, res, classId, forbiddenMessage) => {
     return true;
 };
 
-// ----------------- Class Rename Endpoint -----------------
-// Expects body: { classId: number, name: string }
+// ----------------- Class Update Endpoint (rename / change type) -----------------
+// Expects body: { classId: number, name?: string, class_type?: "lecture" | "seminar" | "laboratory" }
+// At least one of name and class_type; a type can be changed but not cleared.
 app.put("/classes", requireTeacherAuth, async (req, res) => {
     logRequestStart(req);
 
-    const { classId, name } = req.body || {};
+    const { classId, name, class_type: classType } = req.body || {};
     const classIdNum = parsePositiveInteger(classId);
+    const hasName = name !== undefined;
+    const hasType = classType !== undefined;
     const newName = typeof name === "string" ? name.trim() : "";
 
     if (!classIdNum) {
         return res.status(400).send({ error: "classId is required" });
     }
-    if (!newName) {
+    if (!hasName && !hasType) {
+        return res.status(400).send({ error: "name or class_type is required" });
+    }
+    if (hasName && !newName) {
         return res.status(400).send({ error: "name is required" });
     }
+    if (hasType && !CLASS_TYPES.includes(classType)) {
+        return res.status(400).send({
+            error: "class_type must be lecture, seminar or laboratory",
+            code: "class_type_invalid",
+        });
+    }
     try {
-        if (!(await ensureTeacherOwnsClass(req, res, classIdNum, "You do not have permission to rename this class"))) return;
+        if (!(await ensureTeacherOwnsClass(req, res, classIdNum, "You do not have permission to change this class"))) return;
 
+        const sets = [];
+        const params = [];
+        if (hasName) {
+            params.push(newName);
+            sets.push(`name = $${params.length}`);
+        }
+        if (hasType) {
+            params.push(classType);
+            sets.push(`class_type = $${params.length}`);
+        }
+        params.push(classIdNum);
         await pool.query(
-            "UPDATE courses SET name = $1 WHERE id = $2 AND archived_at IS NULL AND deleted_at IS NULL",
-            [newName, classIdNum]
+            `UPDATE courses SET ${sets.join(", ")} WHERE id = $${params.length} AND archived_at IS NULL AND deleted_at IS NULL`,
+            params
         );
         return res.status(200).send({ success: true });
     } catch (error) {
