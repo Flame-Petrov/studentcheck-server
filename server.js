@@ -72,8 +72,6 @@ for (const method of ["get", "post", "put", "delete", "patch"]) {
 const rawInfo = console.info.bind(console);
 const rawWarn = console.warn.bind(console);
 const rawError = console.error.bind(console);
-const LOG_SEPARATOR = "======================";
-
 // File-based logging setup
 const LOG_FILE_PATH = path.join(__dirname, 'server.log');
 const LOG_FILE_MAX_SIZE = 50 * 1024 * 1024; // 50MB
@@ -110,18 +108,18 @@ const writeToLogFile = (content) => {
     }
 };
 
-const writeLogWithSeparator = (writer, ...args) => {
-    const message = args.map(arg => {
-        if (typeof arg === 'string') return arg;
-        return util.inspect(arg, { depth: 2, colors: false });
-    }).join(' ');
+// Write one preformatted line to the console and the log file.
+const writeLogLine = (writer, text) => {
+    writer(text);
+    writeToLogFile(text);
+};
 
-    writer(...args);
-    writer(LOG_SEPARATOR);
-
-    // Also write to file
-    writeToLogFile(message);
-    writeToLogFile(LOG_SEPARATOR);
+// console.* passthrough: join mixed args (objects inspected) into one prefixed line.
+const writeConsoleLine = (writer, tag, ...args) => {
+    const text = args
+        .map((arg) => (typeof arg === "string" ? arg : util.inspect(arg, { depth: 2, colors: false })))
+        .join(" ");
+    writeLogLine(writer, `[${tag} ${formatBgTime()}] ${text}`);
 };
 
 ensureLogFile();
@@ -132,6 +130,8 @@ const LOG_PREVIEW_OBJECT_KEYS = Number.parseInt(process.env.LOG_PREVIEW_OBJECT_K
 const LOG_MAX_DEPTH = Number.parseInt(process.env.LOG_MAX_DEPTH || "4", 10);
 const LOG_COMPACT_BREAK = Number.parseInt(process.env.LOG_COMPACT_BREAK || "180", 10);
 const OMIT_RESPONSE_BODY_FOR_STATUS = new Set([204, 304]);
+// Successful responses are logged as a one-line summary; set true to log their full body.
+const LOG_RESPONSE_BODIES = String(process.env.LOG_RESPONSE_BODIES || "").toLowerCase() === "true";
 const SENSITIVE_LOG_KEYS = new Set([
     "password",
     "password_hash",
@@ -293,27 +293,22 @@ const summarizeRequest = (req, options = {}) => {
     return summary;
 };
 
+// "EMAIL_HASH_REPAIR_FAILED" -> "email hash repair failed".
+const humanizeEventName = (name) => String(name || "").toLowerCase().replace(/_/g, " ").trim();
+
+const LEVEL_WRITER = { error: rawError, warn: rawWarn, info: rawInfo };
+const levelTag = (level) => (level === "error" ? "ERROR" : level === "warn" ? "WARN" : "INFO");
+
+// Write one event line: "[time] LEVEL  <message>".
+const writeEvent = (level, message) => {
+    writeLogLine(LEVEL_WRITER[level] || rawInfo, `[${formatBgTime()}] ${levelTag(level).padEnd(5)} ${message}`);
+};
+
 const emitLog = (level, eventName, payload = {}) => {
-    const line = `[${level.toUpperCase()} ${formatBgTime()}] ${eventName}`;
     const details = formatPayloadFields(payload);
-    const message = details ? `${line} ${details}` : line;
-
-    // Write to file for all log levels
-    try {
-        writeToLogFile(message);
-    } catch (err) {
-        rawError('Failed to write to log file:', err.message);
-    }
-
-    if (level === "error") {
-        writeLogWithSeparator(rawError, message);
-        return;
-    }
-    if (level === "warn") {
-        writeLogWithSeparator(rawWarn, message);
-        return;
-    }
-    writeLogWithSeparator(rawInfo, message);
+    // The words read plainly; the [CODE] keeps logs greppable by event name.
+    const message = `${humanizeEventName(eventName)} [${eventName}]${details ? "  " + details : ""}`;
+    writeEvent(level, message);
 };
 
 const getActionContext = (req) => {
@@ -352,24 +347,25 @@ const logRequestStart = (req, options = {}) => {
         context.actionName = actionName;
     }
 
-    if (!context.startLogged) {
-        context.startLogged = true;
-        const request = summarizeRequest(req, { includeBody });
-        emitLog("info", "ACTION_START", {
-            rid: shortRequestId(context.requestId),
-            action: context.actionName,
-            method: req.method,
-            path: req.originalUrl,
-            note: note || undefined,
-            request,
+    if (context.startLogged) {
+        logActionFlow(req, "request_update", {
+            note: note || null,
+            request: summarizeRequest(req, { includeBody }),
         });
         return;
     }
+    context.startLogged = true;
 
-    logActionFlow(req, "request_update", {
-        note: note || null,
-        request: summarizeRequest(req, { includeBody }),
-    });
+    const request = summarizeRequest(req, { includeBody });
+    const parts = [`rid=${shortRequestId(context.requestId)}`, `ip=${request.ip}`];
+    if (note) parts.push(`(${note})`);
+    if (request.query && Object.keys(request.query).length > 0) {
+        parts.push(`query=${formatFieldValue(request.query)}`);
+    }
+    if (request.body !== undefined) {
+        parts.push(`body=${formatFieldValue(request.body)}`);
+    }
+    writeEvent("info", `→ ${req.method} ${req.originalUrl}  ${parts.join(" ")}`);
 };
 
 const logRequestEnd = (req, res) => {
@@ -377,22 +373,22 @@ const logRequestEnd = (req, res) => {
     if (context.endLogged) return;
     context.endLogged = true;
 
-    let responseSummary = "[no response body captured]";
-    if (context.responseCaptured) {
-        if (OMIT_RESPONSE_BODY_FOR_STATUS.has(res.statusCode)) {
-            responseSummary = `[omitted for status ${res.statusCode}]`;
-        } else {
-            responseSummary = summarizeResponsePayload(context.responseBody);
-        }
+    const status = res.statusCode;
+    const ms = Date.now() - context.receivedAtMs;
+    const outcome = status < 400 ? "OK" : status < 500 ? "client error" : "server error";
+    const level = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
+
+    const parts = [`rid=${shortRequestId(context.requestId)}`];
+    // Full response body on problems (>= 400) or when LOG_RESPONSE_BODIES=true;
+    // otherwise successes stay a one-line summary.
+    const showBody = context.responseCaptured
+        && !OMIT_RESPONSE_BODY_FOR_STATUS.has(status)
+        && (status >= 400 || LOG_RESPONSE_BODIES);
+    if (showBody) {
+        parts.push(`response=${formatFieldValue(summarizeResponsePayload(context.responseBody))}`);
     }
 
-    emitLog("info", "ACTION_END", {
-        rid: shortRequestId(context.requestId),
-        action: context.actionName,
-        status: res.statusCode,
-        ms: Date.now() - context.receivedAtMs,
-        response: responseSummary,
-    });
+    writeEvent(level, `← ${req.method} ${req.originalUrl}  ${status} ${outcome} in ${ms}ms  ${parts.join(" ")}`);
 };
 
 // Structured error logger for route handlers.  Extracts the request ID from the
@@ -419,9 +415,9 @@ const logRouteStep = (req, eventName, data = {}) => {
     });
 };
 
-console.error = (...args) => writeLogWithSeparator(rawError, `[ERROR ${formatBgTime()}]`, ...args);
-console.warn = (...args) => writeLogWithSeparator(rawWarn, `[WARN ${formatBgTime()}]`, ...args);
-console.info = (...args) => writeLogWithSeparator(rawInfo, `[INFO ${formatBgTime()}]`, ...args);
+console.error = (...args) => writeConsoleLine(rawError, "ERROR", ...args);
+console.warn = (...args) => writeConsoleLine(rawWarn, "WARN", ...args);
+console.info = (...args) => writeConsoleLine(rawInfo, "INFO", ...args);
 
 app.use((req, res, next) => {
     const context = getActionContext(req);
