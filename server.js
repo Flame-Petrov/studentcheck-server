@@ -663,6 +663,31 @@ const issueTeacherToken = ({ teacherId, emailHash, email }) => {
     };
 };
 
+// Assistants (Асистент) sign in on the teacher login and use the teacher page.
+// Their token has role "assistant": requireStaffAuth lets them in, while
+// requireTeacherAuth answers 403 (not 401, so the page does not sign them out).
+const issueAssistantToken = ({ assistantId, emailHash, email }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const expiresInSeconds = JWT_EXPIRES_IN_SECONDS;
+    return {
+        token: signAuthToken({
+            secret: JWT_SECRET,
+            payload: {
+                sub: String(assistantId),
+                assistantId: Number(assistantId),
+                role: "assistant",
+                email,
+                emailHash,
+                iss: JWT_ISSUER,
+                aud: JWT_AUDIENCE,
+                iat: now,
+                exp: now + expiresInSeconds,
+            },
+        }),
+        expiresIn: expiresInSeconds,
+    };
+};
+
 // Students get their own token so they can read only their own attendance.
 // role "student" is rejected by requireTeacherAuth.
 const issueStudentToken = ({ studentId }) => {
@@ -689,20 +714,16 @@ const logAuthEvent = (details) => {
     emitLog("info", "AUTH_EVENT", details);
 };
 
-const verifyTeacherRequest = async (req, res, next) => {
-    const requestId = crypto.randomUUID();
-    const parsed = parseAuthorizationHeader(req.headers.authorization);
+const STAFF_ROLES = new Set(["teacher", "assistant"]);
 
+// Checks the bearer token of a teacher or an assistant and that the account
+// still exists (a deleted assistant's token stops working at once).
+// Resolves to { ok: true, role, userId, emailHash, email, ownerTeacherId }
+// or { ok: false, status, error, logStatus, details }.
+const authenticateStaff = async (req) => {
+    const parsed = parseAuthorizationHeader(req.headers.authorization);
     if (!parsed.ok) {
-        logAuthEvent({
-            requestId,
-            endpoint: req.originalUrl,
-            authHeaderPresent: Boolean(req.headers.authorization),
-            tokenVerificationStatus: "rejected_header",
-            statusCode: 401,
-            reason: parsed.error,
-        });
-        return res.status(401).send({ error: parsed.error });
+        return { ok: false, status: 401, error: parsed.error, logStatus: "rejected_header", details: { authHeaderPresent: Boolean(req.headers.authorization), reason: parsed.error } };
     }
 
     const verification = verifyAuthToken({
@@ -712,83 +733,113 @@ const verifyTeacherRequest = async (req, res, next) => {
         audience: JWT_AUDIENCE,
     });
     if (!verification.ok) {
-        logAuthEvent({
-            requestId,
-            endpoint: req.originalUrl,
-            authHeaderPresent: true,
-            tokenVerificationStatus: "invalid_or_expired",
-            verifyReason: verification.reason,
-            statusCode: 401,
-        });
-        return res.status(401).send({ error: "Invalid or expired token" });
+        return { ok: false, status: 401, error: "Invalid or expired token", logStatus: "invalid_or_expired", details: { authHeaderPresent: true, verifyReason: verification.reason } };
     }
     const payload = verification.payload;
-    if (payload.role !== "teacher" || !payload.sub) {
-        logAuthEvent({
-            requestId,
-            endpoint: req.originalUrl,
-            authHeaderPresent: true,
-            tokenVerificationStatus: "invalid_claims",
-            statusCode: 401,
-        });
-        return res.status(401).send({ error: "Invalid or expired token" });
+    if (!STAFF_ROLES.has(payload.role) || !payload.sub) {
+        return { ok: false, status: 401, error: "Invalid or expired token", logStatus: "invalid_claims", details: { authHeaderPresent: true } };
     }
 
-    const teacherId = Number.parseInt(String(payload.sub), 10);
-    if (!Number.isInteger(teacherId) || teacherId <= 0) {
-        logAuthEvent({
-            requestId,
-            endpoint: req.originalUrl,
-            authHeaderPresent: true,
-            tokenVerificationStatus: "invalid_subject",
-            statusCode: 401,
-        });
-        return res.status(401).send({ error: "Invalid or expired token" });
+    const userId = Number.parseInt(String(payload.sub), 10);
+    if (!Number.isInteger(userId) || userId <= 0) {
+        return { ok: false, status: 401, error: "Invalid or expired token", logStatus: "invalid_subject", details: { authHeaderPresent: true } };
     }
 
-    const teacherResult = await pool.query("SELECT id, email_hash FROM users WHERE id = $1 AND role = 'teacher'", [teacherId]);
-    if (!teacherResult.rows.length) {
-        logAuthEvent({
-            requestId,
-            endpoint: req.originalUrl,
-            authHeaderPresent: true,
-            tokenVerificationStatus: "teacher_not_found",
-            statusCode: 401,
-            teacherId,
-        });
-        return res.status(401).send({ error: "Invalid or expired token" });
+    const result = payload.role === "teacher"
+        ? await pool.query("SELECT id, email_hash, NULL::bigint AS owner_teacher_id FROM users WHERE id = $1 AND role = 'teacher'", [userId])
+        : await pool.query(
+            `SELECT u.id, u.email_hash, a.teacher_id AS owner_teacher_id
+             FROM users u
+             JOIN assistants a ON a.user_id = u.id
+             WHERE u.id = $1 AND u.role = 'assistant' AND a.deleted_at IS NULL`,
+            [userId]
+        );
+    if (!result.rows.length) {
+        return { ok: false, status: 401, error: "Invalid or expired token", logStatus: `${payload.role}_not_found`, details: { authHeaderPresent: true, userId } };
     }
-    if (payload.emailHash && teacherResult.rows[0].email_hash && payload.emailHash !== teacherResult.rows[0].email_hash) {
-        // Soft warning only: teacher identity is already validated by signed token + DB teacher id existence.
+    if (payload.emailHash && result.rows[0].email_hash && payload.emailHash !== result.rows[0].email_hash) {
+        // Soft warning only: identity is already validated by signed token + DB id existence.
         logAuthEvent({
-            requestId,
             endpoint: req.originalUrl,
             authHeaderPresent: true,
             tokenVerificationStatus: "email_hash_mismatch_soft",
             statusCode: 200,
-            teacherId,
+            userId,
+            role: payload.role,
+        });
+    }
+    return {
+        ok: true,
+        role: payload.role,
+        userId,
+        emailHash: result.rows[0].email_hash,
+        email: payload.email || null,
+        ownerTeacherId: result.rows[0].owner_teacher_id ? Number(result.rows[0].owner_teacher_id) : null,
+    };
+};
+
+// Express middleware that lets in the given roles ("teacher", "assistant").
+// Sets req.authRole and req.authUserId; for a teacher also req.authTeacherId
+// (which the teacher-only routes use), for an assistant req.authAssistantId
+// and req.authOwnerTeacherId. req.authTeacherId is never set for an
+// assistant, so a teacher-only query cannot pick up the owner's classes.
+const buildStaffAuth = (allowedRoles) => async (req, res, next) => {
+    const requestId = crypto.randomUUID();
+    const auth = await authenticateStaff(req);
+    if (!auth.ok) {
+        logAuthEvent({
+            requestId,
+            endpoint: req.originalUrl,
+            tokenVerificationStatus: auth.logStatus,
+            statusCode: auth.status,
+            ...auth.details,
+        });
+        return res.status(auth.status).send({ error: auth.error });
+    }
+    if (!allowedRoles.includes(auth.role)) {
+        logAuthEvent({
+            requestId,
+            endpoint: req.originalUrl,
+            authHeaderPresent: true,
+            tokenVerificationStatus: "role_not_allowed",
+            statusCode: 403,
+            userId: auth.userId,
+            role: auth.role,
+        });
+        return res.status(403).send({
+            error: auth.role === "assistant" ? "Not available for assistants" : "Only for assistants",
+            code: "role_not_allowed",
         });
     }
 
-    req.authTeacherId = teacherId;
     req.authRequestId = requestId;
-    req.user = {
-        teacherId,
-        role: "teacher",
-        email: payload.email || null,
-    };
-    req.authTeacherEmailHash = teacherResult.rows[0].email_hash;
+    req.authRole = auth.role;
+    req.authUserId = auth.userId;
+    if (auth.role === "teacher") {
+        req.authTeacherId = auth.userId;
+        req.authTeacherEmailHash = auth.emailHash;
+        req.user = { teacherId: auth.userId, role: "teacher", email: auth.email };
+    } else {
+        req.authAssistantId = auth.userId;
+        req.authOwnerTeacherId = auth.ownerTeacherId;
+        req.user = { assistantId: auth.userId, role: "assistant", email: auth.email };
+    }
     logAuthEvent({
         requestId,
         endpoint: req.originalUrl,
         authHeaderPresent: true,
         tokenVerificationStatus: "ok",
         statusCode: 200,
-        teacherId,
-        teacherEmail: req.user.email,
+        userId: auth.userId,
+        role: auth.role,
+        ...(auth.role === "teacher" ? { teacherId: auth.userId, teacherEmail: auth.email } : {}),
     });
-    next();
+    return next();
 };
+
+const verifyTeacherRequest = buildStaffAuth(["teacher"]);
+const verifyStaffRequest = buildStaffAuth(["teacher", "assistant"]);
+const verifyAssistantRequest = buildStaffAuth(["assistant"]);
 
 // The async-handler patch above covers app.get/post/..., not app.use or
 // express.Router, and /api/billing mounts this through a router: a DB error in
@@ -796,6 +847,11 @@ const verifyTeacherRequest = async (req, res, next) => {
 // Send it to the error handler (500) instead.
 const requireTeacherAuth = (req, res, next) =>
     Promise.resolve(verifyTeacherRequest(req, res, next)).catch(next);
+// Teacher or assistant: routes an assistant may use for the classes assigned to them.
+const requireStaffAuth = (req, res, next) =>
+    Promise.resolve(verifyStaffRequest(req, res, next)).catch(next);
+const requireAssistantAuth = (req, res, next) =>
+    Promise.resolve(verifyAssistantRequest(req, res, next)).catch(next);
 
 // Mounted here (not next to express.json) because it needs requireTeacherAuth.
 app.use("/api/billing", createBillingRouter(stripeService, requireTeacherAuth));
@@ -821,6 +877,43 @@ const requireOwnedClass = async (req, res, next) => {
         return res.status(500).send({ error: "Internal server error" });
     }
 };
+
+// Use after requireStaffAuth on routes that take a class_id: a teacher needs
+// to own the class (requireOwnedClass), an assistant to be assigned to it.
+const requireClassAccess = async (req, res, next) => {
+    if (req.authRole !== "assistant") return requireOwnedClass(req, res, next);
+    const rawClassId = req.body?.class_id ?? req.query?.class_id;
+    const classId = Number.parseInt(String(rawClassId ?? ""), 10);
+    if (!Number.isInteger(classId) || classId <= 0) return next();
+    try {
+        const result = await pool.query(
+            `SELECT EXISTS (
+                 SELECT 1 FROM course_assistants ca
+                 WHERE ca.course_id = c.id AND ca.assistant_id = $2
+             ) AS assigned
+             FROM active_courses c
+             WHERE c.id = $1`,
+            [classId, req.authAssistantId]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).send({ error: "Class not found" });
+        }
+        if (!result.rows[0].assigned) {
+            return res.status(403).send({ error: "Class is not assigned to this assistant" });
+        }
+        return next();
+    } catch (error) {
+        logRouteError(req, "CLASS_ACCESS_CHECK_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+};
+
+// SQL condition for "classes this user may see", for the course alias given:
+// a teacher's own classes, or the classes an assistant is assigned to.
+// The placeholder must be bound to req.authUserId.
+const classScopeSql = (req, alias, placeholder) => (req.authRole === "assistant"
+    ? `${alias}.id IN (SELECT ca.course_id FROM course_assistants ca WHERE ca.assistant_id = ${placeholder})`
+    : `${alias}.teacher_id = ${placeholder}`);
 
 const requireStudentAuth = async (req, res, next) => {
     const parsed = parseAuthorizationHeader(req.headers.authorization);
@@ -891,6 +984,8 @@ const REQUIRED_TABLES = [
     "courses",
     "course_enrollments",
     "lessons",
+    "assistants",
+    "course_assistants",
     "attendance_statuses",
     "attendance_records",
     "billing_accounts",
@@ -937,6 +1032,15 @@ const verifyAndPrintTables = async (client) => {
     if (classTypeRows.length === 0) {
         emitLog("error", "DB_SCHEMA_MISSING_CLASS_TYPE", {
             hint: "Run db/migrations/2026-12-02_course_class_type.sql: class routes fail until then.",
+        });
+    }
+    // Assistants: lessons record who started them
+    const { rows: startedByRows } = await client.query(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'lessons' AND column_name = 'started_by'"
+    );
+    if (startedByRows.length === 0) {
+        emitLog("error", "DB_SCHEMA_MISSING_ASSISTANTS", {
+            hint: "Run db/migrations/2026-12-07_assistants.sql: login, scanner and assistant routes fail until then.",
         });
     }
 };
@@ -1213,11 +1317,14 @@ app.post("/teacherLogin", async (req, res) => {
         const emailNorm = normalize(email);
         const emailHash = hashForLookup(emailNorm);
 
+        // Teachers and assistants log in here; a deleted assistant cannot.
         const { rows } = await pool.query(
             `
-            SELECT id, full_name, email_encrypted, email_hash, password_hash
-            FROM users
-            WHERE email_hash = $1 AND role = 'teacher'
+            SELECT u.id, u.role, u.full_name, u.email_encrypted, u.email_hash, u.password_hash
+            FROM users u
+            LEFT JOIN assistants a ON a.user_id = u.id
+            WHERE u.email_hash = $1
+              AND (u.role = 'teacher' OR (u.role = 'assistant' AND a.user_id IS NOT NULL AND a.deleted_at IS NULL))
             `,
             [emailHash]
         );
@@ -1225,8 +1332,9 @@ app.post("/teacherLogin", async (req, res) => {
         if (!teacher) {
             // The stored hash can be wrong for migrated accounts (see repairEmailHash).
             // There are few teachers, so compare their decrypted emails instead.
+            // (Assistants are newer than the migration: their hashes are right.)
             const { rows: teacherRows } = await pool.query(
-                "SELECT id, full_name, email_encrypted, email_hash, password_hash FROM users WHERE role = 'teacher'"
+                "SELECT id, role, full_name, email_encrypted, email_hash, password_hash FROM users WHERE role = 'teacher'"
             );
             teacher = teacherRows.find((row) => getResolvedEmailForResponse(row) === emailNorm) || null;
         }
@@ -1246,17 +1354,27 @@ app.post("/teacherLogin", async (req, res) => {
         await repairEmailHash(req, teacher.id, teacher.email_hash, emailHash);
 
         const resolvedEmail = getResolvedEmailForResponse(teacher);
-        const tokenPayload = issueTeacherToken({
-            teacherId: teacher.id,
-            emailHash: emailHash,
-            email: normalize(resolvedEmail || emailNorm),
-        });
+        const isAssistant = teacher.role === "assistant";
+        const tokenPayload = isAssistant
+            ? issueAssistantToken({
+                assistantId: teacher.id,
+                emailHash: emailHash,
+                email: normalize(resolvedEmail || emailNorm),
+            })
+            : issueTeacherToken({
+                teacherId: teacher.id,
+                emailHash: emailHash,
+                email: normalize(resolvedEmail || emailNorm),
+            });
 
         return res.send({
-            message: "Teacher login successful",
+            message: isAssistant ? "Assistant login successful" : "Teacher login successful",
+            // "teacher" | "assistant": the page hides what an assistant may not do
+            role: isAssistant ? "assistant" : "teacher",
             teacher: {
                 email: resolvedEmail,
-                fullName: teacher.full_name
+                fullName: teacher.full_name,
+                role: isAssistant ? "assistant" : "teacher",
             },
             token: tokenPayload.token,
             accessToken: tokenPayload.token,
@@ -1621,8 +1739,9 @@ app.post("/classes", requireTeacherAuth, async (req, res) => {
     }
 });
 
-// GET /classes lists the logged-in teacher's classes; ?class_id=N returns one of them.
-app.get("/classes", requireTeacherAuth, async (req, res) => {
+// GET /classes lists the logged-in teacher's classes (an assistant: the classes
+// assigned to them); ?class_id=N returns one of them.
+app.get("/classes", requireStaffAuth, async (req, res) => {
     logRequestStart(req);
     const { class_id } = req.query;
     try {
@@ -1633,8 +1752,8 @@ app.get("/classes", requireTeacherAuth, async (req, res) => {
             }
 
             const classResult = await pool.query(
-                `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.id = $1 AND c.teacher_id = $2`,
-                [requestedClassId, req.authTeacherId]
+                `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.id = $1 AND ${classScopeSql(req, "c", "$2")}`,
+                [requestedClassId, req.authUserId]
             );
             if (classResult.rows.length === 0) {
                 return res.status(404).send({ error: "Class not found" });
@@ -1649,8 +1768,8 @@ app.get("/classes", requireTeacherAuth, async (req, res) => {
         }
 
         const classes = await pool.query(
-            `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE c.teacher_id = $1 ORDER BY c.id DESC`,
-            [req.authTeacherId]
+            `SELECT ${CLASS_COLUMNS_SQL} FROM active_courses c WHERE ${classScopeSql(req, "c", "$1")} ORDER BY c.id DESC`,
+            [req.authUserId]
         );
         return res.send({ message: "Classes fetched", classes: classes.rows });
     } catch (error) {
@@ -1926,7 +2045,7 @@ app.post("/class_students", requireTeacherAuth, async (req, res) => {
 
 
 
-app.get("/class_students", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+app.get("/class_students", requireStaffAuth, requireClassAccess, async (req, res) => {
     logRequestStart(req);
     const classId = req.query.class_id;
     if (!classId) {
@@ -1959,6 +2078,473 @@ app.get("/class_students", requireTeacherAuth, requireOwnedClass, async (req, re
 
 
 
+
+// ----------------- Assistants (Асистент) -----------------
+// A teacher creates assistant accounts and sees only their own. An assistant
+// logs in on the teacher login, sees the classes the teacher assigned to them,
+// can run the scanner, read attendance, class history and statistics, but can
+// not change classes or their students (those routes stay requireTeacherAuth).
+
+const ASSISTANT_NAME_MAX_LENGTH = 120;
+const ASSISTANT_EMAIL_TAKEN_RESPONSE = { error: "This email is already in use", code: "email_taken" };
+
+// Same rule as student registration: at least 8 characters, a Latin letter and a digit.
+const isAcceptablePassword = (value) => typeof value === "string"
+    && value.length >= 8
+    && value.length <= 200
+    && /[A-Za-z]/.test(value)
+    && /\d/.test(value);
+
+const PASSWORD_RULE_RESPONSE = {
+    error: "Password must be at least 8 characters and contain a letter and a digit",
+    code: "weak_password",
+};
+
+// Validates { full_name, email, password } fields that are present; a field
+// listed in `required` must be present. Returns { ok, values } or { ok: false, response }.
+const readAssistantFields = (body, required) => {
+    const values = {};
+    if (body.full_name !== undefined || required.includes("full_name")) {
+        const fullName = typeof body.full_name === "string" ? body.full_name.replace(/\s+/g, " ").trim() : "";
+        if (!fullName || fullName.length > ASSISTANT_NAME_MAX_LENGTH) {
+            return { ok: false, response: { error: "full_name is required (at most 120 characters)", code: "invalid_name" } };
+        }
+        values.fullName = fullName;
+    }
+    if (body.email !== undefined || required.includes("email")) {
+        const email = normalizeEmailInput(typeof body.email === "string" ? body.email : "", normalize);
+        if (!isValidEmail(email)) {
+            return { ok: false, response: { error: "A valid email is required", code: "invalid_email" } };
+        }
+        values.email = email;
+    }
+    if (body.password !== undefined || required.includes("password")) {
+        if (!isAcceptablePassword(body.password)) {
+            return { ok: false, response: PASSWORD_RULE_RESPONSE };
+        }
+        values.password = body.password;
+    }
+    return { ok: true, values };
+};
+
+// The teacher's assistants (not deleted), each with the active classes it is
+// assigned to. One assistant when assistantId is given.
+const fetchTeacherAssistants = async (teacherId, assistantId = null) => {
+    const { rows } = await pool.query(
+        `
+        SELECT
+            u.id,
+            u.full_name,
+            u.email_encrypted,
+            u.created_at,
+            COALESCE(
+                json_agg(json_build_object('id', c.id, 'name', c.name, 'class_type', c.class_type) ORDER BY c.name, c.id)
+                    FILTER (WHERE c.id IS NOT NULL),
+                '[]'
+            ) AS classes
+        FROM assistants a
+        JOIN users u ON u.id = a.user_id
+        LEFT JOIN course_assistants ca ON ca.assistant_id = a.user_id
+        LEFT JOIN active_courses c     ON c.id = ca.course_id AND c.teacher_id = a.teacher_id
+        WHERE a.teacher_id = $1
+          AND a.deleted_at IS NULL
+          AND ($2::bigint IS NULL OR a.user_id = $2)
+        GROUP BY u.id
+        ORDER BY u.full_name ASC, u.id ASC
+        `,
+        [teacherId, assistantId]
+    );
+    return rows.map((row) => ({
+        id: Number(row.id),
+        full_name: row.full_name,
+        email: getResolvedEmailForResponse(row),
+        created_at: row.created_at,
+        classes: (row.classes || []).map((c) => ({ id: Number(c.id), name: c.name, class_type: c.class_type })),
+    }));
+};
+
+const lowerText = (value) => String(value ?? "").toLocaleLowerCase("bg").replace(/\s+/g, " ").trim();
+
+// GET /assistants?search=...
+// The teacher's assistants. search matches part of the name, the email or the
+// name of a class the assistant is assigned to (emails are encrypted, so the
+// match runs here; a teacher has few assistants).
+app.get("/assistants", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    try {
+        const assistants = await fetchTeacherAssistants(req.authTeacherId);
+        const query = lowerText(req.query?.search);
+        const filtered = query
+            ? assistants.filter((a) => lowerText(a.full_name).includes(query)
+                || lowerText(a.email).includes(query)
+                || a.classes.some((c) => lowerText(c.name).includes(query)))
+            : assistants;
+        return res.send({ assistants: filtered });
+    } catch (error) {
+        logRouteError(req, "ASSISTANTS_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// POST /assistants  { full_name, email, password }
+app.post("/assistants", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req, { includeBody: false });
+    const fields = readAssistantFields(req.body || {}, ["full_name", "email", "password"]);
+    if (!fields.ok) return res.status(400).send(fields.response);
+    const { fullName, email, password } = fields.values;
+    try {
+        const emailHash = hashForLookup(email);
+        const taken = await pool.query("SELECT 1 FROM users WHERE email_hash = $1", [emailHash]);
+        if (taken.rows.length) return res.status(409).send(ASSISTANT_EMAIL_TAKEN_RESPONSE);
+
+        const passwordHash = await hashPassword(password);
+        // One statement, so the user and the assistant profile are created together.
+        const { rows } = await pool.query(
+            `
+            WITH new_user AS (
+                INSERT INTO users (role, full_name, email_encrypted, email_hash, password_hash)
+                VALUES ('assistant', $1, $2, $3, $4)
+                RETURNING id
+            )
+            INSERT INTO assistants (user_id, teacher_id)
+            SELECT id, $5 FROM new_user
+            RETURNING user_id
+            `,
+            [fullName, encryptRaw(email), emailHash, passwordHash, req.authTeacherId]
+        );
+        const [assistant] = await fetchTeacherAssistants(req.authTeacherId, rows[0].user_id);
+        return res.status(201).send({ message: "Assistant created", assistant });
+    } catch (error) {
+        if (error?.code === "23505") return res.status(409).send(ASSISTANT_EMAIL_TAKEN_RESPONSE);
+        logRouteError(req, "ASSISTANT_CREATE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// Sends 404 and resolves false unless the assistant is one of the teacher's (not deleted).
+const ensureTeacherAssistant = async (req, res, assistantId) => {
+    if (!assistantId) {
+        res.status(400).send({ error: "assistant_id must be a positive integer" });
+        return false;
+    }
+    const { rows } = await pool.query(
+        "SELECT 1 FROM assistants WHERE user_id = $1 AND teacher_id = $2 AND deleted_at IS NULL",
+        [assistantId, req.authTeacherId]
+    );
+    if (!rows.length) {
+        res.status(404).send({ error: "Assistant not found" });
+        return false;
+    }
+    return true;
+};
+
+// PUT /assistants  { assistant_id, full_name?, email?, password? }
+// Edit the name or email, or set a new password (at least one of them).
+app.put("/assistants", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req, { includeBody: false });
+    const body = req.body || {};
+    const assistantId = parsePositiveInteger(body.assistant_id);
+    const fields = readAssistantFields(body, []);
+    if (!fields.ok) return res.status(400).send(fields.response);
+    const { fullName, email, password } = fields.values;
+    if (fullName === undefined && email === undefined && password === undefined) {
+        return res.status(400).send({ error: "Nothing to change: send full_name, email or password" });
+    }
+    try {
+        if (!(await ensureTeacherAssistant(req, res, assistantId))) return;
+
+        const sets = [];
+        const params = [];
+        const add = (sql, value) => {
+            params.push(value);
+            sets.push(`${sql} = $${params.length}`);
+        };
+        if (fullName !== undefined) add("full_name", fullName);
+        if (email !== undefined) {
+            const emailHash = hashForLookup(email);
+            const taken = await pool.query("SELECT 1 FROM users WHERE email_hash = $1 AND id <> $2", [emailHash, assistantId]);
+            if (taken.rows.length) return res.status(409).send(ASSISTANT_EMAIL_TAKEN_RESPONSE);
+            add("email_encrypted", encryptRaw(email));
+            add("email_hash", emailHash);
+        }
+        if (password !== undefined) add("password_hash", await hashPassword(password));
+
+        params.push(assistantId);
+        await pool.query(`UPDATE users SET ${sets.join(", ")} WHERE id = $${params.length} AND role = 'assistant'`, params);
+        const [assistant] = await fetchTeacherAssistants(req.authTeacherId, assistantId);
+        return res.send({ message: "Assistant updated", assistant });
+    } catch (error) {
+        if (error?.code === "23505") return res.status(409).send(ASSISTANT_EMAIL_TAKEN_RESPONSE);
+        logRouteError(req, "ASSISTANT_UPDATE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// DELETE /assistants  { assistant_id }
+// The assistant can no longer log in and leaves every class. The users row
+// stays, so class history still shows who started a lesson; its email_hash is
+// renamed, so the email can be used for a new account.
+app.delete("/assistants", requireTeacherAuth, async (req, res) => {
+    logRequestStart(req);
+    const assistantId = parsePositiveInteger(req.body?.assistant_id ?? req.query?.assistant_id);
+    if (!assistantId) return res.status(400).send({ error: "assistant_id must be a positive integer" });
+
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        const { rows } = await client.query(
+            `UPDATE assistants SET deleted_at = now()
+             WHERE user_id = $1 AND teacher_id = $2 AND deleted_at IS NULL
+             RETURNING user_id`,
+            [assistantId, req.authTeacherId]
+        );
+        if (!rows.length) {
+            await client.query("ROLLBACK");
+            return res.status(404).send({ error: "Assistant not found" });
+        }
+        await client.query("DELETE FROM course_assistants WHERE assistant_id = $1", [assistantId]);
+        await client.query(
+            "UPDATE users SET email_hash = 'deleted:' || id || ':' || email_hash WHERE id = $1 AND email_hash NOT LIKE 'deleted:%'",
+            [assistantId]
+        );
+        await client.query("COMMIT");
+        return res.send({ message: "Assistant deleted", assistant_id: assistantId });
+    } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        logRouteError(req, "ASSISTANT_DELETE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    } finally {
+        client.release();
+    }
+});
+
+// ----------------- Assistants of one class -----------------
+// GET /classes/assistants?class_id=N  the class's assistants
+app.get("/classes/assistants", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+    logRequestStart(req);
+    const classId = parsePositiveInteger(req.query?.class_id);
+    if (!classId) return res.status(400).send({ error: "class_id must be a positive integer" });
+    try {
+        const { rows } = await pool.query(
+            `
+            SELECT u.id, u.full_name, u.email_encrypted, ca.assigned_at
+            FROM course_assistants ca
+            JOIN assistants a ON a.user_id = ca.assistant_id
+            JOIN users u      ON u.id = a.user_id
+            WHERE ca.course_id = $1 AND a.deleted_at IS NULL
+            ORDER BY u.full_name ASC, u.id ASC
+            `,
+            [classId]
+        );
+        return res.send({
+            assistants: rows.map((row) => ({
+                id: Number(row.id),
+                full_name: row.full_name,
+                email: getResolvedEmailForResponse(row),
+                assigned_at: row.assigned_at,
+            })),
+        });
+    } catch (error) {
+        logRouteError(req, "CLASS_ASSISTANTS_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// POST /classes/assistants  { class_id, assistant_id }  assign (no-op if already assigned)
+app.post("/classes/assistants", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+    logRequestStart(req);
+    const classId = parsePositiveInteger(req.body?.class_id);
+    const assistantId = parsePositiveInteger(req.body?.assistant_id);
+    if (!classId) return res.status(400).send({ error: "class_id must be a positive integer" });
+    try {
+        if (!(await ensureTeacherAssistant(req, res, assistantId))) return;
+        const { rowCount } = await pool.query(
+            "INSERT INTO course_assistants (course_id, assistant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            [classId, assistantId]
+        );
+        return res.status(rowCount ? 201 : 200).send({
+            message: rowCount ? "Assistant assigned" : "Assistant already assigned",
+            class_id: classId,
+            assistant_id: assistantId,
+        });
+    } catch (error) {
+        logRouteError(req, "CLASS_ASSISTANT_ASSIGN_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// DELETE /classes/assistants  { class_id, assistant_id }  unassign
+// Lessons the assistant started keep their started_by.
+app.delete("/classes/assistants", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+    logRequestStart(req);
+    const classId = parsePositiveInteger(req.body?.class_id);
+    const assistantId = parsePositiveInteger(req.body?.assistant_id);
+    if (!classId || !assistantId) return res.status(400).send({ error: "class_id and assistant_id must be positive integers" });
+    try {
+        const { rowCount } = await pool.query(
+            "DELETE FROM course_assistants WHERE course_id = $1 AND assistant_id = $2",
+            [classId, assistantId]
+        );
+        if (!rowCount) return res.status(404).send({ error: "Assistant is not assigned to this class" });
+        return res.send({ message: "Assistant removed from class", class_id: classId, assistant_id: assistantId });
+    } catch (error) {
+        logRouteError(req, "CLASS_ASSISTANT_REMOVE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// ----------------- Class history (История на занятията) -----------------
+// Teacher and assigned assistants. One row per lesson with who started it and
+// how many of the students recorded for it were present. Lessons saved before
+// started_by existed were started by the class's teacher (the only one who
+// could), so NULL reads as the teacher.
+const LESSON_SUMMARY_SQL = `
+    SELECT
+        l.id,
+        l.started_at,
+        l.ended_at,
+        sb.id        AS started_by_id,
+        sb.full_name AS started_by_name,
+        sb.role      AS started_by_role,
+        (sa.deleted_at IS NOT NULL) AS started_by_deleted,
+        count(ar.student_id)::integer AS total_count,
+        (count(ar.student_id) FILTER (WHERE st.counts_as_present))::integer AS present_count
+    FROM lessons l
+    JOIN active_courses c          ON c.id = l.course_id
+    LEFT JOIN users sb             ON sb.id = COALESCE(l.started_by, c.teacher_id)
+    LEFT JOIN assistants sa        ON sa.user_id = sb.id
+    LEFT JOIN attendance_records ar ON ar.lesson_id = l.id
+    LEFT JOIN attendance_statuses st ON st.code = ar.status_code
+    WHERE l.course_id = $1
+      AND ($2::bigint IS NULL OR l.id = $2)
+    GROUP BY l.id, sb.id, sb.full_name, sb.role, sa.deleted_at
+    ORDER BY l.started_at DESC NULLS LAST, l.id DESC`;
+
+const serializeLessonSummary = (row) => ({
+    id: Number(row.id),
+    started_at: row.started_at ? row.started_at.toISOString() : null,
+    ended_at: row.ended_at ? row.ended_at.toISOString() : null,
+    started_by: row.started_by_id
+        ? {
+            id: Number(row.started_by_id),
+            full_name: row.started_by_name,
+            role: row.started_by_role,
+            deleted: Boolean(row.started_by_deleted),
+        }
+        : null,
+    present_count: Number(row.present_count) || 0,
+    total_count: Number(row.total_count) || 0,
+});
+
+// GET /classes/lessons?class_id=N  newest first
+app.get("/classes/lessons", requireStaffAuth, requireClassAccess, async (req, res) => {
+    logRequestStart(req);
+    const classId = parsePositiveInteger(req.query?.class_id);
+    if (!classId) return res.status(400).send({ error: "class_id must be a positive integer" });
+    try {
+        const { rows } = await pool.query(LESSON_SUMMARY_SQL, [classId, null]);
+        return res.send({ lessons: rows.map(serializeLessonSummary) });
+    } catch (error) {
+        logRouteError(req, "CLASS_LESSONS_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// GET /classes/lessons/detail?class_id=N&lesson_id=M
+// The lesson plus every student recorded for it (as they were then: students
+// removed from the class since are still listed).
+app.get("/classes/lessons/detail", requireStaffAuth, requireClassAccess, async (req, res) => {
+    logRequestStart(req);
+    const classId = parsePositiveInteger(req.query?.class_id);
+    const lessonId = parsePositiveInteger(req.query?.lesson_id);
+    if (!classId || !lessonId) return res.status(400).send({ error: "class_id and lesson_id must be positive integers" });
+    try {
+        const { rows } = await pool.query(LESSON_SUMMARY_SQL, [classId, lessonId]);
+        if (!rows.length) return res.status(404).send({ error: "Lesson not found" });
+        const { rows: recordRows } = await pool.query(
+            `
+            SELECT ar.student_id, u.full_name, st.faculty_number_encrypted,
+                   ar.status_code, s.counts_as_present, ar.joined_at, ar.left_at
+            FROM attendance_records ar
+            JOIN students st           ON st.user_id = ar.student_id
+            JOIN users u               ON u.id = ar.student_id
+            JOIN attendance_statuses s ON s.code = ar.status_code
+            WHERE ar.lesson_id = $1
+            ORDER BY u.full_name ASC, ar.student_id ASC
+            `,
+            [lessonId]
+        );
+        return res.send({
+            lesson: serializeLessonSummary(rows[0]),
+            records: recordRows.map((row) => ({
+                student_id: Number(row.student_id),
+                full_name: row.full_name,
+                faculty_number: getResolvedFacultyNumberForResponse(row),
+                status: row.status_code,
+                present: Boolean(row.counts_as_present),
+                joined_at: row.joined_at ? row.joined_at.toISOString() : null,
+                left_at: row.left_at ? row.left_at.toISOString() : null,
+            })),
+        });
+    } catch (error) {
+        logRouteError(req, "CLASS_LESSON_DETAIL_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// ----------------- Own account (assistant "Профил") -----------------
+// GET /account  name, email, role; for an assistant also the teacher's name
+app.get("/account", requireStaffAuth, async (req, res) => {
+    logRequestStart(req);
+    try {
+        const { rows } = await pool.query(
+            `
+            SELECT u.full_name, u.email_encrypted, u.role, t.full_name AS teacher_name
+            FROM users u
+            LEFT JOIN assistants a ON a.user_id = u.id
+            LEFT JOIN users t      ON t.id = a.teacher_id
+            WHERE u.id = $1
+            `,
+            [req.authUserId]
+        );
+        if (!rows.length) return res.status(404).send({ error: "Account not found" });
+        const row = rows[0];
+        return res.send({
+            account: {
+                full_name: row.full_name,
+                email: getResolvedEmailForResponse(row),
+                role: row.role,
+                teacher_name: row.teacher_name || null,
+            },
+        });
+    } catch (error) {
+        logRouteError(req, "ACCOUNT_FETCH_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
+
+// PUT /account/password  { current_password, new_password }  assistants only
+app.put("/account/password", checkRouteRateLimit, requireAssistantAuth, async (req, res) => {
+    logRequestStart(req, { includeBody: false });
+    const { current_password: currentPassword, new_password: newPassword } = req.body || {};
+    if (typeof currentPassword !== "string" || !currentPassword) {
+        return res.status(400).send({ error: "current_password is required", code: "current_password_required" });
+    }
+    if (!isAcceptablePassword(newPassword)) return res.status(400).send(PASSWORD_RULE_RESPONSE);
+    try {
+        const { rows } = await pool.query("SELECT password_hash FROM users WHERE id = $1", [req.authUserId]);
+        if (!rows.length) return res.status(404).send({ error: "Account not found" });
+        const check = await verifyLoginPassword(currentPassword, rows[0].password_hash);
+        if (!check.isValid) {
+            return res.status(400).send({ error: "Current password is wrong", code: "wrong_password" });
+        }
+        await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [await hashPassword(newPassword), req.authUserId]);
+        return res.send({ message: "Password changed" });
+    } catch (error) {
+        logRouteError(req, "ACCOUNT_PASSWORD_CHANGE_ERROR", error);
+        return res.status(500).send({ error: "Internal server error" });
+    }
+});
 
 // ----------------- Student self-service endpoints -----------------
 // The logged-in student's courses with attendance totals, in one request.
@@ -2040,7 +2626,7 @@ app.get("/student/courses/:classId/lessons", requireStudentAuth, async (req, res
 // }
 // A record with joined_at/left_at is saved as present, status "absent" without
 // times as absent; other records without times are ignored.
-app.post("/attendance/finish", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+app.post("/attendance/finish", requireStaffAuth, requireClassAccess, async (req, res) => {
     logRequestStart(req);
 
     const { class_id, records, session_id } = req.body || {};
@@ -2230,14 +2816,15 @@ app.post("/attendance/finish", requireTeacherAuth, requireOwnedClass, async (req
 
         const lessonResult = await client.query(
             `
-            INSERT INTO lessons (course_id, started_at, ended_at, client_session_id)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO lessons (course_id, started_at, ended_at, client_session_id, started_by)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (course_id, client_session_id) DO UPDATE SET
                 started_at = LEAST(lessons.started_at, EXCLUDED.started_at),
                 ended_at = GREATEST(lessons.ended_at, EXCLUDED.ended_at)
             RETURNING id
             `,
-            [classIdNum, startedAt, endedAt, sessionId]
+            // started_by: whoever saves the session first (a retry keeps it)
+            [classIdNum, startedAt, endedAt, sessionId, req.authUserId]
         );
         const lessonId = lessonResult.rows[0].id;
 
@@ -2310,7 +2897,7 @@ const fetchClassScans = async (classId, studentId = null) => {
 
 // ----------------- Attendance Timestamps Endpoint -----------------
 // Query: /attendance/timestamps?class_id=...
-app.get("/attendance/timestamps", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+app.get("/attendance/timestamps", requireStaffAuth, requireClassAccess, async (req, res) => {
     logRequestStart(req);
 
     const classIdNum = parsePositiveInteger(req.query.class_id);
@@ -2328,7 +2915,7 @@ app.get("/attendance/timestamps", requireTeacherAuth, requireOwnedClass, async (
 
 // ----------------- Attendance History Endpoint -----------------
 // Query: /attendance/history?class_id=...&student_id=...&faculty_number=...
-app.get("/attendance/history", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+app.get("/attendance/history", requireStaffAuth, requireClassAccess, async (req, res) => {
     logRequestStart(req);
 
     const { class_id, student_id, faculty_number } = req.query || {};
@@ -2365,7 +2952,7 @@ app.get("/attendance/history", requireTeacherAuth, requireOwnedClass, async (req
 // ----------------- Attendance Summary Endpoint -----------------
 // Query: /attendance/summary?class_id=...
 // Every enrolled student with the number of lessons they attended.
-app.get("/attendance/summary", requireTeacherAuth, requireOwnedClass, async (req, res) => {
+app.get("/attendance/summary", requireStaffAuth, requireClassAccess, async (req, res) => {
     logRequestStart(req);
 
     const classIdNum = parsePositiveInteger(req.query.class_id);
@@ -2413,25 +3000,27 @@ app.get("/attendance/summary", requireTeacherAuth, requireOwnedClass, async (req
 //   records:  [[lesson_id, student_id, present 1|0, joined_at_ms|null, left_at_ms|null]]
 // }
 // Lessons are ordered as they were held (migrated lessons without a date first).
-app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
+app.get("/statistics/students", requireStaffAuth, async (req, res) => {
     logRequestStart(req);
-    const teacherId = req.authTeacherId;
+    // A teacher's own classes, or the classes assigned to an assistant
+    const userId = req.authUserId;
+    const scope = classScopeSql(req, "c", "$1");
     const ms = (value) => (value ? new Date(value).getTime() : null);
     try {
         const [courses, lessons, enrollments, records] = await Promise.all([
             pool.query(
-                "SELECT id, name FROM active_courses WHERE teacher_id = $1 ORDER BY name ASC, id ASC",
-                [teacherId]
+                `SELECT c.id, c.name FROM active_courses c WHERE ${scope} ORDER BY c.name ASC, c.id ASC`,
+                [userId]
             ),
             pool.query(
                 `
                 SELECT l.id, l.course_id, l.started_at, l.ended_at
                 FROM lessons l
                 JOIN active_courses c ON c.id = l.course_id
-                WHERE c.teacher_id = $1
+                WHERE ${scope}
                 ORDER BY l.started_at ASC NULLS FIRST, l.id ASC
                 `,
-                [teacherId]
+                [userId]
             ),
             pool.query(
                 `
@@ -2440,10 +3029,10 @@ app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
                 JOIN active_courses c ON c.id = e.course_id
                 JOIN students st ON st.user_id = e.student_id
                 JOIN users u     ON u.id = e.student_id
-                WHERE c.teacher_id = $1
+                WHERE ${scope}
                 ORDER BY u.full_name ASC, e.student_id ASC
                 `,
-                [teacherId]
+                [userId]
             ),
             pool.query(
                 `
@@ -2453,9 +3042,9 @@ app.get("/statistics/students", requireTeacherAuth, async (req, res) => {
                 JOIN active_courses c       ON c.id = l.course_id
                 JOIN course_enrollments e   ON e.course_id = l.course_id AND e.student_id = ar.student_id
                 JOIN attendance_statuses s  ON s.code = ar.status_code
-                WHERE c.teacher_id = $1
+                WHERE ${scope}
                 `,
-                [teacherId]
+                [userId]
             ),
         ]);
 
@@ -2620,7 +3209,9 @@ App context:
 ${APP_RESUME_CONTENT}
 `;
 
-app.post("/support/chat", requireTeacherAuth, async (req, res) => {
+// Teachers and assistants. The server keeps no conversation: each page sends
+// its own history, so every user's chat is their own.
+app.post("/support/chat", requireStaffAuth, async (req, res) => {
     logRequestStart(req, {includeBody: false});
 
     const { message, history, language } = req.body || {};
@@ -2630,6 +3221,9 @@ app.post("/support/chat", requireTeacherAuth, async (req, res) => {
     }
 
     let dynamicSystemPrompt = TRUE_ASSISTANT_SYSTEM_PROMPT;
+    if (req.authRole === "assistant") {
+        dynamicSystemPrompt += "\n\nThe user is a teaching assistant (Асистент), not a teacher. They see only the classes their teacher assigned to them: they can start the scanner, view attendance, class history and statistics, and download the attendance table, but cannot create, rename or archive classes, add or remove students, or manage payments. For those, tell them to ask their teacher.";
+    }
     if (language === 'bg') {
         dynamicSystemPrompt += "\n\nThe user's application interface is set to Bulgarian. You MUST respond to all queries in Bulgarian.";
     } else if (language === 'en') {
