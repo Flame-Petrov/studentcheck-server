@@ -53,6 +53,13 @@ if (!JWT_SECRET) {
 
 const app = express();
 
+// Render puts a reverse proxy in front of the app. Without this, req.ip is the
+// proxy's address and every user shares one rate-limit / login-throttle bucket.
+// A hop count (not `true`): Render appends to X-Forwarded-For, so trusting the
+// whole header would let a client pick its own IP. TRUST_PROXY_HOPS overrides.
+const trustProxyHops = Number.parseInt(String(process.env.TRUST_PROXY_HOPS ?? "1"), 10);
+app.set("trust proxy", Number.isInteger(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
+
 // Express 4 does not catch rejected promises from async route handlers: an
 // unexpected DB error in a route without its own try/catch crashed the whole
 // process. Route those rejections to the error handler registered before listen().
@@ -682,7 +689,7 @@ const logAuthEvent = (details) => {
     emitLog("info", "AUTH_EVENT", details);
 };
 
-const requireTeacherAuth = async (req, res, next) => {
+const verifyTeacherRequest = async (req, res, next) => {
     const requestId = crypto.randomUUID();
     const parsed = parseAuthorizationHeader(req.headers.authorization);
 
@@ -782,6 +789,13 @@ const requireTeacherAuth = async (req, res, next) => {
     });
     next();
 };
+
+// The async-handler patch above covers app.get/post/..., not app.use or
+// express.Router, and /api/billing mounts this through a router: a DB error in
+// the teacher lookup was an unhandled rejection, which ends the Node process.
+// Send it to the error handler (500) instead.
+const requireTeacherAuth = (req, res, next) =>
+    Promise.resolve(verifyTeacherRequest(req, res, next)).catch(next);
 
 // Mounted here (not next to express.json) because it needs requireTeacherAuth.
 app.use("/api/billing", createBillingRouter(stripeService, requireTeacherAuth));
@@ -2708,8 +2722,10 @@ app.post("/support/chat", requireTeacherAuth, async (req, res) => {
         }
 
         // 3. Fallback for all other unexpected errors
+        // The full error goes to the log only: Gemini's messages can carry
+        // request details (model, key/project hints) the browser must not see.
         logRouteError(req, "SUPPORT_CHAT_ERROR", error);
-        return res.status(500).send({ error: `Gemini API Error: ${errorMessage}` });
+        return res.status(500).send({ error: "Support service unavailable" });
     }
 });
 
